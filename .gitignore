@@ -1,0 +1,11 @@
+# ESPHome
+secrets.yaml
+.esphome/
+
+# Python
+__pycache__/
+*.pyc
+
+# Eigene Scans und Logs
+*.csv
+aenderungen*.txt

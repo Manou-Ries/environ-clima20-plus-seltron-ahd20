@@ -1,0 +1,1058 @@
+# =====================================================================
+# CLIMA 20 PLUS+ (Seltron AHD20) - ESP32-S3 -> USB-Host -> STM32 VCP -> Modbus ASCII -> Home Assistant
+# Protokoll: Modbus ASCII, 9600 8N1, Slave 128. Lesen per FC03.
+# SCHREIBEN: Der Regler versteht FC16 (mehrere Register schreiben), nicht FC06.
+# Seine FC16-Antwort ist nicht normkonform (Byte-Count-Feld angehängt, kein CR/LF), deshalb sendet das Skript clima_write_script
+# einen rohen FC16-Frame (1 Register) und ignoriert die Antwort. Erfolg = Zurücklesen (Abfrage alle 30 s).
+# Zwei Wege führen in dasselbe Skript:
+#   a) API-Aktion clima_write_register (reg, value), mit Sicherheitsschalter "CLIMA Schreiben freigegeben"
+#   b) Bedienelemente in HA: Zahlenfelder (Parallelverschiebung, Tag-Soll, Nacht-Soll, Steilheit), Auswahlfeld "CLIMA Betriebsart wählen"
+#      und Schalter "CLIMA Pumpe Hand AUS".
+#      Sie sind die ausdrückliche Handlung und brauchen den Sicherheitsschalter nicht. Die Zahlenfelder sind bewusst Eingabefelder (kein Schieber),
+#      damit nicht bei jedem Ziehen in den Reglerspeicher geschrieben wird.
+# Sicherungen:
+#   1. (nur API-Aktion) Schalter "CLIMA Schreiben freigegeben" muss an sein (nach jedem Start aus, nach jedem Schreibvorgang wieder aus)
+#   2. Whitelist mit Wertegrenzen (Rohwerte):
+#        R6 Betriebsart 0...3 (0 Zeitprogramm, 1 Tag, 2 Nacht, 3 Aus). Getestet am 03.11.2026 über das HA-Auswahlfeld (je ca. 1...1,5 min, dann zurück auf Tag):
+#          Nacht: Raum-Soll 21,0 -> 18,0 °C, Vorlauf-Soll 40,0 -> 37,0 °C | Zeitprogramm: Raum-Soll blieb 21,0 °C (Programm stand auf Tag)
+#          Aus: Raum-Soll 6,0 °C, Vorlauf-Soll 4,0 °C, Heizquelle-Soll 4,0 °C, Mischer-Stellgröße -7 (fährt zu), Pumpe lief in den ersten 90 s weiter
+#          Es wird nur der Betriebsart-Wert 0...3 geschrieben. Bit 12 (0x1000) in R6 ist eine Statusflagge des Reglers und wird nie mitgeschrieben.
+#          Verglichen wird nur das Low-Byte (R6 und 0xFF). Der Ausgangswert vor dem Test war 1 = Tag.
+#        R7 Tag-Soll 150...250 | R8 Nacht-Soll 100...230 (je x0,1 °C)
+#        R1080 Steilheit 30...200 (x0,01) | R1081 Parallelverschiebung -50...50 (x0,1 K)
+#        R33 Pumpe im Handbetrieb (nur Werte 0 oder 1, und nur wenn in R33 und R34 sonst nichts gesetzt ist, also kein Mischer-Handbit):
+#          Schreiben R33 = 1 -> Regler stellt die Pumpe auf Hand AUS (danach liest R34 = 1, R33 = 0, R35 Bit 0 = 0)
+#          Schreiben R33 = 0 -> Pumpe wieder AUTO (R34 liest 0). Getestet am 03.11.2026, Wirkung nach 4...13 s sichtbar.
+#          Schreiben auf R34 bewirkt nichts und ist deshalb nicht erlaubt. Lese- und Schreibseite verhalten sich hier verschieden,
+#          darum gibt es für R33 keinen 'schon gleich'-Vergleich.
+#          Der HA-Schalter "CLIMA Pumpe Hand AUS" gibt die Pumpe nach 10 min selbst wieder an die Automatik zurück (Skript clima_pumpe_timeout).
+#        Parallelverschiebung R1081 getestet am 03.11.2026: -18 (-1,8 K) -> Vorlauf-Soll 40,8 -> 39,0 °C, Heizquelle-Soll = Vorlauf-Soll + 5 K.
+#        Über die HA-Zahlenfelder getestet am 03.11.2026 (je Wert hoch und zurück, Rückmeldung nach 20...30 s):
+#          R8 Nacht-Soll 18,0 <-> 18,5 | R7 Tag-Soll 21,0 <-> 21,5 | R1080 Steilheit 1,10 <-> 1,15 (Vorlauf-Soll 40,0 <-> 40,9 °C bei 3,7 °C außen)
+#   3. Ist der Wert schon gleich, wird nicht geschrieben (Schonung des Reglerspeichers)
+#   4. Gesendet wird nur, wenn der Bus mindestens 1,5 s ruhig war (kein Eingriff in laufende Abfragen)
+#   5. Jeder Schreibvorgang und jede Ablehnung steht im ESP-Log (Tag clima_write)
+# Geschrieben wird nur auf ausdrückliche Anweisung.
+#
+# STATUS-LED (v11): Die adressierbare RGB-LED (WS2812) am Pin ${led_pin} (Substitution oben, bei manchen Boards GPIO38) zeigt den Zustand an:
+#   grün     Tag (oder Zeitprogramm in der Tagphase), Pumpe läuft, kein Handbetrieb
+#   orange   Nacht (oder Zeitprogramm in der Nachtphase) oder Handbetrieb von Pumpe/Mischer (R34 Bit 0...2) bei laufender Pumpe
+#   rot      Betriebsart Aus oder Pumpe aus (auch Pumpe Hand AUS)
+#   rot blinkend  seit 90 s keine Daten vom Regler | blau: Start, Daten noch nicht da
+#   Die Tag-/Nachtphase im Zeitprogramm wird am wirksamen Raum-Soll (R46) gegen Tag-Soll (R7) und Nacht-Soll (R8) erkannt.
+#   Die rote Dauer-LED auf manchen Boards ist die Betriebs-LED (fest verdrahtet) und lässt sich nicht steuern.
+#   Ein von Hand am Stellmotor verstellter Mischer (Handhebel) ist für den Regler nicht erkennbar, nur der Handbetrieb am Regler (R34).
+#   HA: Schalter "CLIMA Status-LED" (aus = LED dunkel), Textsensor "CLIMA Status-LED Zustand" zeigt, was die LED gerade anzeigen soll.
+#
+# Registerkarte (PC-Scan + Umstell-Tests vom 03.11.2026, int16 mit Vorzeichen)
+#   Lesbar: 0-59, 80-97, 100-135, 400-459, 700-741, 784-825 (60-79 und alles andere bis 999: Fehlerantwort)
+#   R0  Minute:Sekunde   R1 Tag:Stunde   R2 Jahr:Monat   (je High-Byte:Low-Byte, Reglerzeit; ging beim Test ca. 11 min nach)
+#   R6  Betriebsart (Low-Byte): 0 Zeitprogramm, 1 Tag, 2 Nacht, 3 Aus (am Display durchgeschaltet: 0, 2, 3, 1)
+#       Bit 12 (0x1000, Rohwert 4097 statt 1): schaltete am 03.11.2026 um 05:11, 07:41 und 13:41 Uhr (Reglerzeit rund 11 min nach, also 05:00 / 07:30 / 13:30).
+#       Vermutung: das Wochenprogramm steht gerade auf Tag. Noch nicht bestätigt, im ESP als Diagnose-Sensor "Zeitprogramm Tagphase (vermutet)".
+#   R7  Raum-Soll Tag (x0,1 °C)      R8 Raum-Soll Nacht (x0,1 °C)           (durch Schreiben bestätigt, 03.11.2026)
+#   R46 Raum-Soll wirksam (x0,01 °C) R57 Kopie davon (x0,1 °C)  -> KEINE Raumtemperatur!
+#   R38 Vorlauf IST   R39 Außentemp.   R40 Heizquelle IST   R49 Vorlauf SOLL   R51 Heizquelle SOLL (= R49 + S3.2)  (alle x0,1 °C)
+#   R50 Außentemperatur stark gedämpft (x0,1 °C)
+#   R47 / R52 / R58 = -500: kein Raumfühler angeschlossen (Sentinel)
+#   Bits R33/R34/R35: 1 Pumpe, 2 Mischer AUF (Plus), 4 Mischer ZU (Minus)
+#     R34 = Hand-Maske (Bit 1 = Ausgang auf Hand), R33 = Hand-Sollzustand (Bit 1 = EIN), R35 = tatsächlich geschaltet
+#     Der Mischer wird in Impulsen von ca. 4 s angesteuert -> R35 Bit 1/2 ist nur eine Momentaufnahme
+#   R101, R103 Mischer-Stellgröße (ca. -7...+7), R102 0/1/2/-1 (offen), R104 Taktzähler (~14 s)
+#   R700-R741 und R784-R825: Wochenprogramme (7 Tage x 6 Register), Bitreihenfolge noch offen
+#   Konstant/offen: R3 (101), R4 (221), R26 (20728), R29 (1), R41 (1500). R400 zählt langsam (14157 -> 14158 am 03.11.), Bedeutung offen
+#   EINSTELLPARAMETER (1000-1799, durch Umstellen am Regler und Zurückstellen bestätigt)
+#     Aktueller Wert = 1000 + x, Minimum = 1400 + x, Maximum = 1600 + x (an allen 5 Parametern geprüft)
+#     R1080 Steilheit Heizkurve         x0,01   Wert 110 = 1,10     Grenzen 10 ... 260   (0,10 ... 2,60)
+#     R1081 Parallelverschiebung        x0,1 K  Wert 0              Grenzen -150 ... 150 (-15,0 ... +15,0 K)
+#     R1040 S3.1 max. Kesseltemperatur  1 °C    Wert 90             Grenzen 60 ... 160
+#     R1041 S3.2 Kesselerhöhung         1 K     Wert 5              Grenzen 0 ... 25     (R51 = R49 + R1041)
+#     R1100 min. Kesseltemperatur       1 °C    Wert 10             Grenzen 10 ... 90
+#   Wahrscheinlich ein zweites Kurvenpaar (nicht geprüft): R1085 (50, Grenzen wie Steilheit), R1086 (0, Grenzen wie Parallelverschiebung)
+#   Schreiben getestet am PC (03.11.2026): FC06 ohne Antwort, FC16 mit 1 Register übernimmt den Wert (R8 180 -> 185 -> 180).
+#   Antwort des Reglers: ":80 10 0008 0001 02 65" ohne CR/LF. Das 02 stammt aus der Anfrage; die Prüfsumme gilt mit diesem Byte.
+# =====================================================================
+
+substitutions:
+  led_pin: GPIO48   # RGB-LED (WS2812): ESP32-S3-DevKitC-1 v1.0 und viele N16R8-Boards GPIO48, v1.1 GPIO38
+
+esphome:
+  name: esp-s3
+  friendly_name: ESP S3
+  min_version: 2026.10.0
+  name_add_mac_suffix: false
+
+esp32:
+  variant: esp32s3
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: UART0
+  baud_rate: 115200
+
+api:
+  actions:
+    - action: clima_write_register
+      variables:
+        reg: int
+        value: int
+      then:
+        - script.execute:
+            id: clima_write_script
+            reg: !lambda 'return reg;'
+            value: !lambda 'return value;'
+            ui: false
+
+script:
+  # Gemeinsamer Schreibablauf: prüfen -> auf ruhigen Bus warten -> rohen FC16-Frame senden. Mehrere Aufträge werden nacheinander abgearbeitet.
+  - id: clima_write_script
+    mode: queued
+    max_runs: 6
+    parameters:
+      reg: int
+      value: int
+      ui: bool
+    then:
+      - lambda: |-
+          id(clima_w_ok) = false;
+          if (!ui && !id(clima_write_enable).state) {
+            ESP_LOGW("clima_write", "ABGELEHNT: Schalter 'Schreiben freigegeben' ist aus (R%d = %d)", reg, value);
+            return;
+          }
+          auto raw = [](float s, float k) -> float { return isnan(s) ? NAN : roundf(s * k); };
+          bool ok = false;
+          float cur = NAN;
+          if (reg == 6)    { ok = (value >= 0 && value <= 3);     cur = isnan(id(clima_r06).state) ? NAN : (float) (((int) id(clima_r06).state) & 0xFF); }   // Betriebsart 0 Zeitprogramm, 1 Tag, 2 Nacht, 3 Aus (Bit 12 ist nur Status)
+          if (reg == 7)    { ok = (value >= 150 && value <= 250); cur = id(clima_r07).state; }                                      // Tag-Soll 15,0 ... 25,0 °C
+          if (reg == 8)    { ok = (value >= 100 && value <= 230); cur = id(clima_r08).state; }                                      // Nacht-Soll 10,0 ... 23,0 °C
+          if (reg == 1080) { ok = (value >= 30 && value <= 200);  cur = raw(id(clima_steilheit).state, 100.0f); }                  // Steilheit 0,30 ... 2,00
+          if (reg == 1081) { ok = (value >= -50 && value <= 50);  cur = raw(id(clima_parallelverschiebung).state, 10.0f); }        // -5,0 ... +5,0 K
+          if (reg == 33) {                                                                                             // Pumpe Handbetrieb (nur R33 schreibbar)
+            float r33 = id(clima_r33).state, r34 = id(clima_r34).state;
+            ok = (value == 0 || value == 1) && !isnan(r33) && !isnan(r34) && (int) r33 <= 1 && (int) r34 <= 1;
+            cur = NAN;   // Lese- und Schreibseite verhalten sich bei R33/R34 nicht gleich (Test 03.11.2026): kein 'schon gleich'-Vergleich
+          }
+          if (!ok) {
+            ESP_LOGW("clima_write", "ABGELEHNT: Register oder Wert nicht erlaubt (R%d = %d)", reg, value);
+            if (!ui) id(clima_write_enable).turn_off();
+            return;
+          }
+          if (!isnan(cur) && (int) cur == value) {
+            ESP_LOGW("clima_write", "NICHT GESCHRIEBEN: R%d steht schon auf %d", reg, value);
+            if (!ui) id(clima_write_enable).turn_off();
+            return;
+          }
+          id(clima_w_ok) = true;
+      - wait_until:
+          condition:
+            lambda: 'return !id(clima_w_ok) || (id(clima_last_rx_ms) != 0 && (millis() - id(clima_last_rx_ms)) > 1500);'
+          timeout: 45s
+      - lambda: |-
+          if (!id(clima_w_ok)) return;
+          id(clima_w_ok) = false;
+          if (id(clima_last_rx_ms) == 0 || (millis() - id(clima_last_rx_ms)) <= 1500) {
+            ESP_LOGW("clima_write", "ABGELEHNT: Bus war 45 s lang nicht ruhig (R%d = %d)", reg, value);
+            if (!ui) id(clima_write_enable).turn_off();
+            return;
+          }
+          uint16_t r = (uint16_t) reg;
+          uint16_t v = (uint16_t)(int16_t) value;
+          uint8_t b[9] = {0x80, 0x10, (uint8_t)(r >> 8), (uint8_t)(r & 0xFF), 0x00, 0x01, 0x02, (uint8_t)(v >> 8), (uint8_t)(v & 0xFF)};
+          uint8_t lrc = 0;
+          for (uint8_t x : b) lrc += x;
+          lrc = (uint8_t)(0x100 - lrc);
+          char buf[40];
+          int n = snprintf(buf, sizeof(buf), ":%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X\r\n",
+                           b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], lrc);
+          ESP_LOGW("clima_write", "SCHREIBE R%d = %d (FC16, 1 Register, %s): %.*s", reg, value, ui ? "HA-Bedienelement" : "API-Aktion", n - 2, buf);
+          id(clima_uart)->write_array((const uint8_t *) buf, n);
+          if (!ui) id(clima_write_enable).turn_off();
+
+  # Pumpe per HA auf Hand AUS: nach 10 min automatisch zurück auf Automatik (R33 = 0)
+  - id: clima_pumpe_timeout
+    mode: restart
+    then:
+      - delay: 10min
+      - logger.log:
+          format: "Pumpe Hand AUS: 10 min um, gebe die Pumpe an die Automatik zurück"
+          level: WARN
+          tag: clima_write
+      - script.execute:
+          id: clima_write_script
+          reg: 33
+          value: 0
+          ui: true
+
+globals:
+  - id: clima_w_ok
+    type: bool
+    initial_value: 'false'
+  - id: clima_last_rx_ms
+    type: uint32_t
+    initial_value: '0'
+  # Status-LED: logischer Zustand (für den Textsensor) und tatsächlich angezeigte Farbe (damit nur bei Änderung gesendet wird)
+  - id: clima_led_log
+    type: int
+    initial_value: '-1'
+  - id: clima_led_phys
+    type: int
+    initial_value: '-1'
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+# CLIMA 20 PLUS+ / Seltron AHD20 - STM32 Virtual ComPort
+# USB-Host am ESP32-S3 (VID 0483 / PID 5740)
+usb_uart:
+  - type: stm32_vcp
+    vid: 0x0483
+    pid: 0x5740
+    channels:
+      - id: clima_uart
+        baud_rate: 9600
+        data_bits: 8
+        parity: NONE
+        stop_bits: 1
+        buffer_size: 512
+        debug: false
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/automjordan/esphome-modbus-ascii
+      ref: main
+    refresh: 1d
+
+# Modbus ASCII: Slave 128. Lesen FC03, 34 Register je Durchlauf (ca. 12 s). Schreiben über clima_write_script (roher FC16-Frame, siehe Kopf).
+modbus_ascii:
+  id: clima_modbus
+  uart_id: clima_uart
+  address: 128
+  update_interval: 30s
+  command_throttle: 250ms
+  response_timeout: 1000ms
+
+sensor:
+  # ---------- Temperaturen (direkt skaliert) ----------
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Vorlauf IST"
+    id: clima_vorlauf_ist
+    register: 38
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Außentemperatur"
+    id: clima_aussentemperatur
+    register: 39
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Heizquelle"
+    id: clima_heizquelle
+    register: 40
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Vorlauf SOLL"
+    id: clima_vorlauf_soll
+    register: 49
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Raum SOLL"
+    id: clima_raum_soll
+    register: 46
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 2
+    filters:
+      - multiply: 0.01
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  # ---------- Status-, Hand- und Sollwert-Register (Rohwerte; daraus werden unten Texte, Bits und skalierte Werte abgeleitet) ----------
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R06"
+    id: clima_r06
+    register: 6
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R35"
+    id: clima_r35
+    register: 35
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R33"
+    id: clima_r33
+    register: 33
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R34"
+    id: clima_r34
+    register: 34
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R07"
+    id: clima_r07
+    register: 7
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R08"
+    id: clima_r08
+    register: 8
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R50"
+    id: clima_r50
+    register: 50
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R51"
+    id: clima_r51
+    register: 51
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  # ---------- Reglerzeit (R0 Min:Sek, R1 Tag:Std, R2 Jahr:Monat) ----------
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R00"
+    id: clima_r00
+    register: 0
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R01"
+    id: clima_r01
+    register: 1
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R02"
+    id: clima_r02
+    register: 2
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  # ---------- Mischer-Regelung (R101/R103 Stellgröße, R102 offen, R104 Taktzähler) ----------
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R101"
+    register: 101
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R102"
+    register: 102
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R103"
+    register: 103
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R104"
+    register: 104
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  # ---------- Konstante / offene Register ----------
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R03"
+    register: 3
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R04"
+    register: 4
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R26"
+    register: 26
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R29"
+    register: 29
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R41"
+    register: 41
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R400"
+    register: 400
+    signed: false
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R47"
+    register: 47
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R52"
+    register: 52
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA RAW R58"
+    register: 58
+    signed: true
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  # ---------- Abgeleitete Werte (kein zusätzlicher Modbus-Zugriff) ----------
+  - platform: template
+    name: "CLIMA Tag-Soll"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(clima_r07).state)) return {};
+      return id(clima_r07).state * 0.1f;
+
+  - platform: template
+    name: "CLIMA Nacht-Soll"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(clima_r08).state)) return {};
+      return id(clima_r08).state * 0.1f;
+
+  - platform: template
+    name: "CLIMA Außentemperatur gedämpft"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(clima_r50).state)) return {};
+      return id(clima_r50).state * 0.1f;
+
+  - platform: template
+    name: "CLIMA Heizquelle SOLL"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(clima_r51).state)) return {};
+      return id(clima_r51).state * 0.1f;
+
+  - platform: template
+    name: "CLIMA Reglerzeit Abweichung"
+    id: clima_zeit_abweichung
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: |-
+      // Reglerzeit minus Home-Assistant-Zeit (nur Uhrzeit, ohne Datum); negativ = Regler geht nach
+      if (isnan(id(clima_r00).state) || isnan(id(clima_r01).state)) return {};
+      auto now = id(ha_time).now();
+      if (!now.is_valid()) return {};
+      uint16_t a = (uint16_t) id(clima_r00).state;
+      uint16_t b = (uint16_t) id(clima_r01).state;
+      int ctrl = (int)(b & 0xFF) * 3600 + (int)(a >> 8) * 60 + (int)(a & 0xFF);
+      int ha = now.hour * 3600 + now.minute * 60 + now.second;
+      int d = ctrl - ha;
+      if (d > 43200) d -= 86400;
+      if (d < -43200) d += 86400;
+      return d / 60.0f;
+
+  # ---------- Einstellparameter (1000-1799), nur lesen ----------
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Steilheit"
+    id: clima_steilheit
+    register: 1080
+    signed: true
+    state_class: measurement
+    accuracy_decimals: 2
+    filters:
+      - multiply: 0.01
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Parallelverschiebung"
+    id: clima_parallelverschiebung
+    register: 1081
+    signed: true
+    unit_of_measurement: "K"
+    state_class: measurement
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA S3.1 max. Kesseltemperatur"
+    id: clima_s31_max_kessel
+    register: 1040
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA S3.2 Kesselerhöhung"
+    id: clima_s32_kesselerhoehung
+    register: 1041
+    signed: true
+    unit_of_measurement: "K"
+    accuracy_decimals: 0
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA Min. Kesseltemperatur"
+    id: clima_min_kessel
+    register: 1100
+    signed: true
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 0
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+text_sensor:
+  - platform: template
+    name: "CLIMA Betriebsart"
+    id: clima_betriebsart
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(clima_r06).state)) return {};
+      switch ((int) id(clima_r06).state & 0xFF) {
+        case 0: return std::string("Zeitprogramm");
+        case 1: return std::string("Tag");
+        case 2: return std::string("Nacht");
+        case 3: return std::string("Aus");
+        default: return std::string("Unbekannt");
+      }
+
+  - platform: template
+    name: "CLIMA Reglerzeit"
+    id: clima_reglerzeit
+    update_interval: 60s
+    lambda: |-
+      if (isnan(id(clima_r00).state) || isnan(id(clima_r01).state) || isnan(id(clima_r02).state)) return {};
+      uint16_t a = (uint16_t) id(clima_r00).state;
+      uint16_t b = (uint16_t) id(clima_r01).state;
+      uint16_t c = (uint16_t) id(clima_r02).state;
+      char buf[24];
+      snprintf(buf, sizeof(buf), "%02d.%02d.20%02d %02d:%02d:%02d",
+               (int)(b >> 8), (int)(c & 0xFF), (int)(c >> 8), (int)(b & 0xFF), (int)(a >> 8), (int)(a & 0xFF));
+      return std::string(buf);
+
+  # Was die Status-LED gerade anzeigen soll (zur Kontrolle in HA, auch wenn man die LED nicht sieht)
+  - platform: template
+    name: "CLIMA Status-LED Zustand"
+    id: clima_led_text
+    icon: mdi:led-on
+
+binary_sensor:
+  # R35: tatsächlich geschalteter Ausgang. 1 Pumpe, 2 Mischer AUF (Plus), 4 Mischer ZU (Minus)
+  - platform: template
+    name: "CLIMA Pumpe"
+    device_class: running
+    lambda: |-
+      if (isnan(id(clima_r35).state)) return {};
+      return (((int) id(clima_r35).state) & 1) != 0;
+
+  # Der Mischer wird in Impulsen von ca. 4 s gefahren: bei 30 s Abfrage ist das nur eine Momentaufnahme
+  - platform: template
+    name: "CLIMA Mischer AUF (Momentaufnahme)"
+    lambda: |-
+      if (isnan(id(clima_r35).state)) return {};
+      return (((int) id(clima_r35).state) & 2) != 0;
+
+  - platform: template
+    name: "CLIMA Mischer ZU (Momentaufnahme)"
+    lambda: |-
+      if (isnan(id(clima_r35).state)) return {};
+      return (((int) id(clima_r35).state) & 4) != 0;
+
+  # R34 != 0: mindestens ein Ausgang steht am Regler auf Handbetrieb (Pumpe/Mischer nicht in AUTO)
+  - platform: template
+    name: "CLIMA Handbetrieb aktiv"
+    device_class: problem
+    lambda: |-
+      if (isnan(id(clima_r34).state)) return {};
+      return (((int) id(clima_r34).state) & 7) != 0;
+
+  # R6 Bit 12 (0x1000): Bedeutung vermutet (Wochenprogramm steht auf Tag), nur zur Beobachtung
+  - platform: template
+    name: "CLIMA Zeitprogramm Tagphase (vermutet)"
+    entity_category: diagnostic
+    lambda: |-
+      if (isnan(id(clima_r06).state)) return {};
+      return (((int) id(clima_r06).state) & 0x1000) != 0;
+
+switch:
+  # Sicherung für das Schreiben: nach Neustart immer aus, schaltet sich nach jedem Schreibvorgang selbst wieder aus
+  - platform: template
+    name: "CLIMA Schreiben freigegeben"
+    id: clima_write_enable
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+
+  # Status-LED ein/aus (aus = dunkel). Nach Neustart wie zuletzt.
+  - platform: template
+    name: "CLIMA Status-LED"
+    id: clima_led_enable
+    icon: mdi:led-on
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+
+  # Pumpe per Hand AUS (schreibt R33 = 1) bzw. zurück auf Automatik (R33 = 0). Der Zustand kommt vom Regler (R34 Bit 0 = Hand, R33 Bit 0 = EIN),
+  # er springt deshalb erst nach der nächsten Abfrage (bis ca. 30 s). Nach 10 min geht die Pumpe von selbst zurück auf Automatik.
+  - platform: template
+    name: "CLIMA Pumpe Hand AUS"
+    id: clima_pumpe_hand_aus
+    icon: mdi:pump-off
+    lambda: |-
+      float a = id(clima_r33).state;
+      float b = id(clima_r34).state;
+      if (isnan(a) || isnan(b)) return {};
+      return ((((int) b) & 1) != 0) && ((((int) a) & 1) == 0);
+    turn_on_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 33
+          value: 1
+          ui: true
+      - script.execute: clima_pumpe_timeout
+    turn_off_action:
+      - script.stop: clima_pumpe_timeout
+      - script.execute:
+          id: clima_write_script
+          reg: 33
+          value: 0
+          ui: true
+
+# Einstellwerte zum Schreiben. Der angezeigte Wert ist immer der zuletzt vom Regler gelesene (Abfrage alle 30 s), nicht der eingegebene.
+number:
+  - platform: template
+    name: "CLIMA Parallelverschiebung einstellen"
+    id: clima_num_parallel
+    icon: mdi:thermometer-plus
+    min_value: -5.0
+    max_value: 5.0
+    step: 0.1
+    unit_of_measurement: "K"
+    mode: box
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_parallelverschiebung).state;
+      if (isnan(v)) return {};
+      return v;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 1081
+          value: !lambda 'return (int) lroundf(x * 10.0f);'
+          ui: true
+
+  - platform: template
+    name: "CLIMA Steilheit einstellen"
+    id: clima_num_steilheit
+    icon: mdi:chart-line
+    min_value: 0.30
+    max_value: 2.00
+    step: 0.01
+    mode: box
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_steilheit).state;
+      if (isnan(v)) return {};
+      return v;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 1080
+          value: !lambda 'return (int) lroundf(x * 100.0f);'
+          ui: true
+
+  - platform: template
+    name: "CLIMA Tag-Soll einstellen"
+    id: clima_num_tag_soll
+    icon: mdi:weather-sunny
+    min_value: 15.0
+    max_value: 25.0
+    step: 0.1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_r07).state;
+      if (isnan(v)) return {};
+      return v / 10.0f;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 7
+          value: !lambda 'return (int) lroundf(x * 10.0f);'
+          ui: true
+
+  - platform: template
+    name: "CLIMA Nacht-Soll einstellen"
+    id: clima_num_nacht_soll
+    icon: mdi:weather-night
+    min_value: 10.0
+    max_value: 23.0
+    step: 0.1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    mode: box
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_r08).state;
+      if (isnan(v)) return {};
+      return v / 10.0f;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 8
+          value: !lambda 'return (int) lroundf(x * 10.0f);'
+          ui: true
+
+# Betriebsart wählen (schreibt R6 = 0 Zeitprogramm, 1 Tag, 2 Nacht, 3 Aus). Angezeigt wird immer die zuletzt vom Regler gelesene Betriebsart (Abfrage alle 30 s),
+# die Auswahl springt deshalb erst nach der nächsten Abfrage um (bis ca. 30 s). Aus = Heizkreis aus: bewusst wählen.
+select:
+  - platform: template
+    name: "CLIMA Betriebsart wählen"
+    id: clima_sel_betriebsart
+    icon: mdi:calendar-clock
+    options:
+      - "Zeitprogramm"
+      - "Tag"
+      - "Nacht"
+      - "Aus"
+    update_interval: 30s
+    lambda: |-
+      if (isnan(id(clima_r06).state)) return {};
+      switch ((int) id(clima_r06).state & 0xFF) {
+        case 0: return std::string("Zeitprogramm");
+        case 1: return std::string("Tag");
+        case 2: return std::string("Nacht");
+        case 3: return std::string("Aus");
+        default: return {};
+      }
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 6
+          value: !lambda |-
+            if (x == "Zeitprogramm") return 0;
+            if (x == "Tag") return 1;
+            if (x == "Nacht") return 2;
+            if (x == "Aus") return 3;
+            return -1;
+          ui: true
+
+# Status-LED (RGB, WS2812). Nur intern: HA sieht sie nicht als Licht, gesteuert wird sie vom interval unten.
+light:
+  - platform: esp32_rmt_led_strip
+    id: clima_status_led
+    internal: true
+    pin: ${led_pin}
+    num_leds: 1
+    chipset: ws2812
+    channel_colors: GRB
+    use_psram: false
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
+
+# Farbe alle 500 ms neu bestimmen (500 ms wegen des Blinkens bei Kommunikationsausfall). Gesendet wird nur bei Änderung.
+interval:
+  - interval: 500ms
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          bool phase = ((now / 500) % 2) == 0;
+          // logischer Zustand: 0 Start/unbekannt, 1 Kommunikation gestört, 2 rot, 3 orange, 4 grün
+          int logic;
+          if (id(clima_last_rx_ms) == 0) {
+            logic = (now < 180000) ? 0 : 1;                    // 3 min Anlaufzeit, danach Störung
+          } else if (now - id(clima_last_rx_ms) > 90000) {
+            logic = 1;                                          // seit 90 s keine Daten vom Regler
+          } else {
+            float r06 = id(clima_r06).state, r34 = id(clima_r34).state, r35 = id(clima_r35).state;
+            if (isnan(r06) || isnan(r34) || isnan(r35)) {
+              logic = 0;
+            } else {
+              int mode = ((int) r06) & 0xFF;                    // 0 Zeitprogramm, 1 Tag, 2 Nacht, 3 Aus
+              int hand = ((int) r34) & 7;                       // Handbetrieb: 1 Pumpe, 2/4 Mischer
+              bool pump = (((int) r35) & 1) != 0;
+              bool night = false;
+              if (mode == 2) {
+                night = true;
+              } else if (mode == 0) {                           // Zeitprogramm: Phase am wirksamen Raum-Soll erkennen
+                float soll = id(clima_raum_soll).state;
+                float tag = id(clima_r07).state / 10.0f;
+                float nacht = id(clima_r08).state / 10.0f;
+                if (!isnan(soll) && !isnan(tag) && !isnan(nacht))
+                  night = (fabsf(soll - nacht) < 0.05f) && (fabsf(soll - tag) >= 0.05f);
+              }
+              if (mode == 3 || !pump) logic = 2;                // rot: Aus oder Pumpe aus (auch Hand AUS)
+              else if (hand != 0 || night) logic = 3;           // orange: Handbetrieb oder Nacht
+              else logic = 4;                                   // grün
+            }
+          }
+          if (logic != id(clima_led_log)) {
+            id(clima_led_log) = logic;
+            static const char *names[] = {"Start / keine Daten", "Kommunikation gestört", "Rot: Aus oder Pumpe aus", "Orange: Nacht oder Handbetrieb", "Grün: Tag"};
+            id(clima_led_text).publish_state(names[logic]);
+          }
+          // angezeigte Farbe: 0 aus, 1 blau, 2 rot, 3 orange, 4 grün
+          int phys;
+          if (!id(clima_led_enable).state) phys = 0;
+          else if (logic == 0) phys = 1;
+          else if (logic == 1) phys = phase ? 2 : 0;            // rot blinkend
+          else if (logic == 2) phys = 2;
+          else if (logic == 3) phys = 3;
+          else phys = 4;
+          if (phys != id(clima_led_phys)) {
+            id(clima_led_phys) = phys;
+            auto call = id(clima_status_led).make_call();
+            call.set_transition_length(0);
+            if (phys == 0) {
+              call.set_state(false);
+            } else {
+              float r = 0, g = 0, b = 0;
+              if (phys == 1) { b = 1.0f; }
+              else if (phys == 2) { r = 1.0f; }
+              else if (phys == 3) { r = 1.0f; g = 0.30f; }
+              else { g = 1.0f; }
+              call.set_state(true);
+              call.set_rgb(r, g, b);
+              call.set_brightness(0.35f);
+            }
+            call.perform();
+          }
