@@ -6,7 +6,8 @@
 # einen rohen FC16-Frame (1 Register) und ignoriert die Antwort. Erfolg = Zurücklesen (Abfrage alle 30 s).
 # Zwei Wege führen in dasselbe Skript:
 #   a) API-Aktion clima_write_register (reg, value), mit Sicherheitsschalter "CLIMA Schreiben freigegeben"
-#   b) Bedienelemente in HA: Zahlenfelder (Parallelverschiebung, Tag-Soll, Nacht-Soll, Steilheit), Auswahlfeld "CLIMA Betriebsart wählen"
+#   b) Bedienelemente in HA: Zahlenfelder (Parallelverschiebung, Tag-Soll, Nacht-Soll, Steilheit, ab v12 Mischer P/I/D S2.8-S2.10),
+#      Auswahlfeld "CLIMA Betriebsart wählen"
 #      und Schalter "CLIMA Pumpe Hand AUS".
 #      Sie sind die ausdrückliche Handlung und brauchen den Sicherheitsschalter nicht. Die Zahlenfelder sind bewusst Eingabefelder (kein Schieber),
 #      damit nicht bei jedem Ziehen in den Reglerspeicher geschrieben wird.
@@ -20,6 +21,11 @@
 #          Verglichen wird nur das Low-Byte (R6 und 0xFF). Der Ausgangswert vor dem Test war 1 = Tag.
 #        R7 Tag-Soll 150...250 | R8 Nacht-Soll 100...230 (je x0,1 °C)
 #        R1080 Steilheit 30...200 (x0,01) | R1081 Parallelverschiebung -50...50 (x0,1 K)
+#        (v12) R1027 S2.8 P-Konstante 5...20 | R1028 S2.9 I-Konstante 4...25 | R1029 S2.10 D-Konstante 4...25 (je x0,1)
+#          Zuordnung über Wert/Minimum/Maximum gegen die Anleitung (07.12.2026). Lesen bestätigt: HA zeigte 0,7 / 0,8 / 0,6,
+#          wie am 01.12.2026 am Regler eingestellt. Schreiben getestet am 07.12.2026 über das HA-Zahlenfeld:
+#          R1028 S2.9 0,8 -> 0,9 -> 0,8, Rückmeldung je nach 30...60 s, S2.8/S2.10 blieben unverändert.
+#          S2.8 und S2.10 laufen über denselben Weg, wurden aber nicht einzeln hoch und zurück geschrieben.
 #        R33 Pumpe im Handbetrieb (nur Werte 0 oder 1, und nur wenn in R33 und R34 sonst nichts gesetzt ist, also kein Mischer-Handbit):
 #          Schreiben R33 = 1 -> Regler stellt die Pumpe auf Hand AUS (danach liest R34 = 1, R33 = 0, R35 Bit 0 = 0)
 #          Schreiben R33 = 0 -> Pumpe wieder AUTO (R34 liest 0). Getestet am 03.11.2026, Wirkung nach 4...13 s sichtbar.
@@ -68,6 +74,10 @@
 #     R1040 S3.1 max. Kesseltemperatur  1 °C    Wert 90             Grenzen 60 ... 160
 #     R1041 S3.2 Kesselerhöhung         1 K     Wert 5              Grenzen 0 ... 25     (R51 = R49 + R1041)
 #     R1100 min. Kesseltemperatur       1 °C    Wert 10             Grenzen 10 ... 90
+#     (v12) Menü S2.n = R(1019 + n), Menü S3.n = R(1039 + n) - aus den Grenzen in der Anleitung abgeleitet:
+#     R1027 S2.8 P-Konstante Mischventil  x0,1    Wert 10 = 1,0       Grenzen 5 ... 20     (0,5 ... 2,0)
+#     R1028 S2.9 I-Konstante Mischventil  x0,1    Wert 10 = 1,0       Grenzen 4 ... 25     (0,4 ... 2,5)
+#     R1029 S2.10 D-Konstante Mischventil x0,1    Wert 10 = 1,0       Grenzen 4 ... 25     (0,4 ... 2,5)
 #   Wahrscheinlich ein zweites Kurvenpaar (nicht geprüft): R1085 (50, Grenzen wie Steilheit), R1086 (0, Grenzen wie Parallelverschiebung)
 #   Schreiben getestet am PC (03.11.2026): FC06 ohne Antwort, FC16 mit 1 Register übernimmt den Wert (R8 180 -> 185 -> 180).
 #   Antwort des Reglers: ":80 10 0008 0001 02 65" ohne CR/LF. Das 02 stammt aus der Anfrage; die Prüfsumme gilt mit diesem Byte.
@@ -129,6 +139,9 @@ script:
           if (reg == 8)    { ok = (value >= 100 && value <= 230); cur = id(clima_r08).state; }                                      // Nacht-Soll 10,0 ... 23,0 °C
           if (reg == 1080) { ok = (value >= 30 && value <= 200);  cur = raw(id(clima_steilheit).state, 100.0f); }                  // Steilheit 0,30 ... 2,00
           if (reg == 1081) { ok = (value >= -50 && value <= 50);  cur = raw(id(clima_parallelverschiebung).state, 10.0f); }        // -5,0 ... +5,0 K
+          if (reg == 1027) { ok = (value >= 5 && value <= 20);    cur = raw(id(clima_s28_p).state, 10.0f); }                       // S2.8 P-Konstante 0,5 ... 2,0
+          if (reg == 1028) { ok = (value >= 4 && value <= 25);    cur = raw(id(clima_s29_i).state, 10.0f); }                       // S2.9 I-Konstante 0,4 ... 2,5
+          if (reg == 1029) { ok = (value >= 4 && value <= 25);    cur = raw(id(clima_s210_d).state, 10.0f); }                      // S2.10 D-Konstante 0,4 ... 2,5
           if (reg == 33) {                                                                                             // Pumpe Handbetrieb (nur R33 schreibbar)
             float r33 = id(clima_r33).state, r34 = id(clima_r34).state;
             ok = (value == 0 || value == 1) && !isnan(r33) && !isnan(r34) && (int) r33 <= 1 && (int) r34 <= 1;
@@ -233,7 +246,7 @@ external_components:
       ref: main
     refresh: 1d
 
-# Modbus ASCII: Slave 128. Lesen FC03, 34 Register je Durchlauf (ca. 12 s). Schreiben über clima_write_script (roher FC16-Frame, siehe Kopf).
+# Modbus ASCII: Slave 128. Lesen FC03, 37 Register je Durchlauf (ca. 13 s). Schreiben über clima_write_script (roher FC16-Frame, siehe Kopf).
 modbus_ascii:
   id: clima_modbus
   uart_id: clima_uart
@@ -738,6 +751,52 @@ sensor:
       then:
         - lambda: 'id(clima_last_rx_ms) = millis();'
 
+  # Mischventil-Regler (Menü S2.8-S2.10). Zuordnung über Wert/Minimum/Maximum (R1400+x / R1600+x) gegen die Anleitung, noch nicht durch Umstellen bestätigt
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA S2.8 Mischer P-Konstante"
+    id: clima_s28_p
+    register: 1027
+    signed: true
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA S2.9 Mischer I-Konstante"
+    id: clima_s29_i
+    register: 1028
+    signed: true
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
+  - platform: modbus_ascii
+    modbus_ascii_id: clima_modbus
+    name: "CLIMA S2.10 Mischer D-Konstante"
+    id: clima_s210_d
+    register: 1029
+    signed: true
+    state_class: measurement
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - multiply: 0.1
+    on_value:
+      then:
+        - lambda: 'id(clima_last_rx_ms) = millis();'
+
 text_sensor:
   - platform: template
     name: "CLIMA Betriebsart"
@@ -896,6 +955,70 @@ number:
           id: clima_write_script
           reg: 1080
           value: !lambda 'return (int) lroundf(x * 100.0f);'
+          ui: true
+
+  # Mischventil-Regler S2.8-S2.10 (Grenzen laut Anleitung und R1400+x / R1600+x)
+  - platform: template
+    name: "CLIMA S2.8 Mischer P-Konstante einstellen"
+    id: clima_num_s28_p
+    icon: mdi:tune-variant
+    min_value: 0.5
+    max_value: 2.0
+    step: 0.1
+    mode: box
+    entity_category: config
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_s28_p).state;
+      if (isnan(v)) return {};
+      return v;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 1027
+          value: !lambda 'return (int) lroundf(x * 10.0f);'
+          ui: true
+
+  - platform: template
+    name: "CLIMA S2.9 Mischer I-Konstante einstellen"
+    id: clima_num_s29_i
+    icon: mdi:tune-variant
+    min_value: 0.4
+    max_value: 2.5
+    step: 0.1
+    mode: box
+    entity_category: config
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_s29_i).state;
+      if (isnan(v)) return {};
+      return v;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 1028
+          value: !lambda 'return (int) lroundf(x * 10.0f);'
+          ui: true
+
+  - platform: template
+    name: "CLIMA S2.10 Mischer D-Konstante einstellen"
+    id: clima_num_s210_d
+    icon: mdi:tune-variant
+    min_value: 0.4
+    max_value: 2.5
+    step: 0.1
+    mode: box
+    entity_category: config
+    update_interval: 30s
+    lambda: |-
+      float v = id(clima_s210_d).state;
+      if (isnan(v)) return {};
+      return v;
+    set_action:
+      - script.execute:
+          id: clima_write_script
+          reg: 1029
+          value: !lambda 'return (int) lroundf(x * 10.0f);'
           ui: true
 
   - platform: template

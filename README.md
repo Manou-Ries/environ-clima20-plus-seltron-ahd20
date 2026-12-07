@@ -19,7 +19,7 @@ Der Hersteller dokumentiert die Schnittstelle nicht. Alles hier wurde durch Regi
 - **Modbus ASCII**, 9600 Baud 8N1, Slave-ID **128**
 - Lesen mit **FC03**, Schreiben **nur mit FC16** (ein Register) – FC06 wird nicht beantwortet
 - Die FC16-Antwort ist nicht normkonform (Byte-Count angehängt, kein CR/LF) → Antwort ignorieren, Erfolg per Zurücklesen prüfen
-- Live-Werte in R0–R135, Einstellparameter (Steilheit, Parallelverschiebung, Kesselgrenzen) in R1000–R1799
+- Live-Werte in R0–R135, Einstellparameter (Steilheit, Parallelverschiebung, Kesselgrenzen, Menü S2) in R1000–R1799 – Menü S2.n liegt in R(1019 + n)
 - Der USB-Port verträgt nur **einen** Host gleichzeitig (PC **oder** ESP)
 
 Details: [`docs/Registerliste.md`](docs/Registerliste.md)
@@ -57,8 +57,8 @@ Sie liefert unter anderem:
 
 - Vorlauf Ist/Soll, Heizquelle Ist/Soll, Außentemperatur (auch gedämpft), Raum-Soll
 - Betriebsart, Reglerzeit und ihre Abweichung zur HA-Zeit, Pumpe, Mischer, Handbetrieb
-- Steilheit, Parallelverschiebung, Kesselgrenzen
-- **Schreiben** von Betriebsart, Tag-/Nacht-Soll, Steilheit, Parallelverschiebung und „Pumpe Hand AUS“ – mit Whitelist und Wertegrenzen, Schreibsperre, „nur bei Änderung schreiben“ und automatischer Rückkehr der Pumpe in die Automatik nach 10 min
+- Steilheit, Parallelverschiebung, Kesselgrenzen, P-/I-/D-Konstante des Mischventils (S2.8–S2.10)
+- **Schreiben** von Betriebsart, Tag-/Nacht-Soll, Steilheit, Parallelverschiebung, Mischer-P/I/D und „Pumpe Hand AUS“ – mit Whitelist und Wertegrenzen, Schreibsperre, „nur bei Änderung schreiben“ und automatischer Rückkehr der Pumpe in die Automatik nach 10 min
 - Status-LED (WS2812) für Tag / Nacht / Aus / Störung
 
 Vor dem Kompilieren eine `secrets.yaml` mit `wifi_ssid` und `wifi_password` anlegen (Vorlage: [`esphome/secrets.example.yaml`](esphome/secrets.example.yaml)). Empfehlenswert ist außerdem ein API-Schlüssel (`api: encryption: key: …`) und ein OTA-Passwort, die in der Vorlage-Firmware nicht gesetzt sind.

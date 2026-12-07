@@ -133,7 +133,34 @@ Achtung: Die Parameter sind **unterschiedlich skaliert**.
 
 Wirkung bei rund 4 °C außen und 21 °C Raum-Soll: Steilheit +0,1 ≈ +1,7…1,8 K Vorlauf-Soll, Parallelverschiebung +1,0 K ≈ +1,0 K.
 
-R1200–R1399 enthält fast nur 1 / 257 (`0x0101`) / 289 (`0x0121`) / 322 (`0x0142`) – vermutlich Konfigurations- oder Zuordnungstabellen. Der übrige Bereich 1000–1799 ist noch nicht zugeordnet.
+### Menü S2 – Einstellungen des Heizkreises
+
+**Menü S2.n = R(1019 + n)**, Menü S3.n = R(1039 + n). Abgeleitet durch Abgleich von Wert, Minimum (R1400 + x) und Maximum (R1600 + x) mit den Einstellbereichen der Bedienungsanleitung. Alle Grenzen passen exakt.
+
+| Menü | Reg | FC | Parameter (Anleitung) | Skalierung | Grenzen (roh) | Status |
+|---|---|---|---|---|---|---|
+| S2.1 | R1020 | 03 | Auswirkung der Raumtemperatur | ×0,1 | 0 … 30 | über Grenzen |
+| S2.2 | R1021 | 03 | Raumfühlereinfluss T3/T4 (Auto/Ja/Nein) | Auswahl | 0 … 2 | über Grenzen |
+| S2.3 | R1022 | 03 | (in der Anleitung nicht beschrieben) | | 0 … 3 | offen |
+| S2.4 | R1023 | 03 | Betriebsart der Umwälzpumpe | Auswahl | 0 … 3 | über Grenzen |
+| S2.5 | R1024 | 03 | minimale Vorlauftemperatur | 1 °C | 10 … 90 | über Grenzen |
+| S2.6 | R1025 | 03 | maximale Vorlauftemperatur | 1 °C | 20 … 150 | über Grenzen |
+| S2.7 | R1026 | 03 | Verdrehspiel des Mischventils | 1 s | 0 … 5 | über Grenzen |
+| **S2.8** | **R1027** | **03/16** | **P-Konstante des Mischventils** | ×0,1 | 5 … 20 (0,5 … 2,0) | **bestätigt** (Lesen) |
+| **S2.9** | **R1028** | **03/16** | **I-Konstante des Mischventils** | ×0,1 | 4 … 25 (0,4 … 2,5) | **bestätigt** (Lesen und Schreiben) |
+| **S2.10** | **R1029** | **03/16** | **D-Konstante des Mischventils** | ×0,1 | 4 … 25 (0,4 … 2,5) | **bestätigt** (Lesen) |
+| S2.11 | R1030 | 03 | minimale Vorlauftemperatur Kühlung | ×0,1 °C | 100 … 200 | über Grenzen |
+| S2.12 | R1031 | 03 | Ausschaltpunktverschiebung | 1 K | −10 … 10 | über Grenzen |
+| S2.13 | R1032 | 03 | Differenzbeschränkung Vorlauf/Rücklauf | 1 K | 3 … 30 | über Grenzen |
+| S2.14 | R1033 | 03 | konstante Vorlauftemperatur (Nein/Ja) | Auswahl | 0 … 1 | über Grenzen |
+| S2.15 | R1034 | 03 | Ausschaltverzögerung Umwälzpumpe | 1 min | 0 … 10 | über Grenzen |
+| S2.16 | R1035 | 03 | Auswirkung der Raumtemperatur (Kühlung) | ×0,1 | 0 … 30 | über Grenzen |
+
+**Bestätigung S2.8–S2.10 (Dezember 2026):** Am Regler eingestellte Werte 0,7 / 0,8 / 0,6 wurden genau so gelesen. S2.9 wurde per FC16 von 0,8 auf 0,9 und zurück geschrieben, die Rückmeldung kam nach 30–60 s, die Nachbarregister blieben unverändert. S2.8 und S2.10 wurden nicht einzeln geschrieben.
+
+„Über Grenzen“ heißt: Wert, Minimum und Maximum passen zur Anleitung, am Regler umgestellt wurde der Parameter aber noch nicht.
+
+R1200–R1399 enthält fast nur 1 / 257 (`0x0101`) / 289 (`0x0121`) / 322 (`0x0142`) – vermutlich Konfigurations- oder Zuordnungstabellen. Der übrige Bereich 1000–1799 ist noch nicht zugeordnet. Mit derselben Methode (Grenzen aus der Anleitung gegen R1400 + x / R1600 + x) lassen sich vermutlich auch die Menüs S1 und S4 zuordnen.
 
 ### Offen
 
@@ -152,7 +179,7 @@ R1200–R1399 enthält fast nur 1 / 257 (`0x0101`) / 289 (`0x0121`) / 322 (`0x01
 | FC06 (Write Single Register) | keine Antwort – **nicht unterstützt** |
 | FC16 (Write Multiple Registers) mit 1 Register | Wert wird übernommen |
 
-Mit FC16 hoch und zurück geschrieben und zurückgelesen: R6, R7, R8, R33, R1080, R1081. Die Rückmeldung im Live-Bereich kommt nach wenigen Sekunden bis etwa 30 s.
+Mit FC16 hoch und zurück geschrieben und zurückgelesen: R6, R7, R8, R33, R1028, R1080, R1081. Die Rückmeldung im Live-Bereich kommt nach wenigen Sekunden bis etwa 30 s.
 
 ### Die FC16-Antwort ist nicht normkonform
 
